@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+JP_DIR = HERE / "japan"   # 日本版叠加层：japan/NN-*.md 与 japan/glossary.tsv
 
 
 def parse_args():
@@ -172,6 +173,139 @@ def source_rev():
     return "", ""
 
 
+# ===================== 日本版叠加层 =====================
+# 上游正文不动，japan/NN-*.md 按条覆盖。条目用「### 条号｜上游原标题」定位：
+# 先按原标题精确匹配（上游插条、改号也不会错位），找不到再看条号，标题对不上就跳过并报警。
+JP_STATUS = {
+    "改写": ("jp", "🇯🇵 日本版"),
+    "通用": ("uni", "🌏 通用"),
+    "仅中国": ("cn", "🇨🇳 仅中国"),
+    "待本地化": ("todo", "⏳ 待本地化"),
+}
+JP_FIELDS = ("状态", "标题", "说人话", "成本", "收益", "来源", "备注", "在日本怎么办", "在日本")
+
+# 没写叠加条目时，用这些词粗判「正文里有中国特有的东西」→ 标待本地化；都没有就算通用。
+# 只看标题和正文几栏，不看「来源」（健康类条目的来源常是国内指南，但结论各国通用）。
+CN_MARK = re.compile(
+    r"中国|国内|国务院|本省|省级|县级|市监|人社|医保|社保|公积金|户口|户籍|居委|社区卫生|派出所|"
+    r"人民法院|检察院|民政|残联|卫健委|疾控|条例|民法典|刑法|治安管理|[0-9０-９千万]元|人民币|微信|支付宝|淘宝|"
+    r"拼多多|抖音|京东|美团|12\d{3}|(?:打|拨|叫)\s*120|96110|学信网|征信|个税|编制|高考|中考|国考|考公")
+
+
+def _norm(t):
+    return re.sub(r"\s+", "", t or "")
+
+
+def load_overlay(n):
+    """读 japan/NN-*.md，返回 (节导语行列表, {条号: 条目})。没有文件就返回空。"""
+    hits = sorted(JP_DIR.glob("%02d-*.md" % n)) + sorted(JP_DIR.glob("%02d.md" % n))
+    if not hits:
+        return [], {}
+    intro, items, cur = [], {}, None
+    for ln in hits[0].read_text(encoding="utf-8").split("\n"):
+        m = re.match(r"^###\s+(\d+)\s*[｜|]\s*(.*)$", ln)
+        if m:
+            cur = {"no": int(m.group(1)), "orig": m.group(2).strip(), "f": {}, "last": None}
+            items[cur["no"]] = cur
+            continue
+        if cur is None:
+            if ln.strip() and not ln.startswith("#") and not ln.startswith("<!--"):
+                intro.append(ln.strip())
+            continue
+        mf = re.match(r"^-\s*(%s)：(.*)$" % "|".join(JP_FIELDS), ln)
+        if mf:
+            key = "在日本" if mf.group(1) == "在日本怎么办" else mf.group(1)
+            cur["last"] = key
+            cur["f"][key] = mf.group(2).strip()
+            continue
+        if not ln.strip():
+            cur["last"] = None
+            continue
+        if cur["last"]:
+            cur["f"][cur["last"]] += ln.strip()
+    for it in items.values():
+        st = it["f"].get("状态")
+        if st is not None and st not in JP_STATUS:
+            print("[日本版] 第 %d 节第 %d 条的状态「%s」不认识" % (n, it["no"], st), file=sys.stderr)
+    return intro, items
+
+
+def match_overlay(entries, items, sec_no):
+    """把叠加条目对到上游条目上，返回 {上游条号: 叠加条目}。"""
+    by_title = {_norm(it["orig"]): it for it in items.values() if it["orig"]}
+    used, out = set(), {}
+    for e in entries:
+        it = by_title.get(_norm(e["title"]))
+        if it is None:
+            cand = items.get(e["no"])
+            if cand and not cand["orig"]:
+                it = cand
+            elif cand and cand["no"] not in used and _norm(cand["orig"]) not in {_norm(x["title"]) for x in entries}:
+                print("[日本版] 第 %d 节第 %d 条：上游标题已变，叠加内容暂不套用，请复核\n    叠加：%s\n    上游：%s"
+                      % (sec_no, e["no"], cand["orig"], e["title"]), file=sys.stderr)
+                JP_WARN.append("%d-%d" % (sec_no, e["no"]))
+        if it is not None:
+            out[e["no"]] = it
+            used.add(it["no"])
+    for it in items.values():
+        if it["no"] not in used and _norm(it["orig"]) not in {_norm(e["title"]) for e in entries}:
+            print("[日本版] 第 %d 节叠加条目 %d（%s）在上游找不到了" % (sec_no, it["no"], it["orig"]), file=sys.stderr)
+    return out
+
+
+JP_WARN = []
+
+
+def load_glossary():
+    """japan/glossary.tsv：每行「中国词<TAB>日本对照[<TAB>正则]」。纯数字词按整号匹配（120 不会命中 1200）。"""
+    p = JP_DIR / "glossary.tsv"
+    out = []
+    if not p.exists():
+        return out
+    for ln in p.read_text(encoding="utf-8").split("\n"):
+        if not ln.strip() or ln.startswith("#") or "\t" not in ln:
+            continue
+        parts = [x.strip() for x in ln.split("\t")]
+        term, hint = parts[0], parts[1]
+        if len(parts) > 2 and parts[2]:
+            pat = parts[2]          # 第三列可写正则，比如 120 只在「打 120」时才算急救电话
+        elif term.isdigit():
+            pat = r"(?<![\d#])%s(?!\d)" % re.escape(term)
+        else:
+            pat = re.escape(term)
+        out.append((re.compile(pat), term, hint))
+    return out
+
+
+GLOSSARY = load_glossary()
+
+
+def entry_text(e):
+    f = e["fields"]
+    return " ".join([e["title"]] + [f.get(k, "") for k in ("说人话", "成本", "收益", "备注")])
+
+
+def glossary_hints(text):
+    seen, out = set(), []
+    for pat, term, hint in GLOSSARY:
+        if hint in seen:
+            continue
+        if pat.search(text):
+            seen.add(hint)
+            out.append("%s → %s" % (term, hint))
+    return out
+
+
+def jp_status(e, ov):
+    if ov:
+        st = ov["f"].get("状态", "").strip()
+        if st in JP_STATUS:
+            return st
+        return "改写" if ov["f"].get("说人话") else "通用"
+    # 只看标题和「说人话」：这两栏是读者照着做的部分，收益/备注里的研究背景提到中国不算
+    return "待本地化" if CN_MARK.search(e["title"] + " " + e["fields"].get("说人话", "")) else "通用"
+
+
 CSS = r"""
 *,*::before,*::after{box-sizing:border-box}
 :root{
@@ -284,6 +418,19 @@ section{margin-bottom:44px}
 .src .sbody{font-size:12.5px;line-height:1.8;color:var(--t2);padding:8px 0 2px;word-break:break-word;overflow-wrap:anywhere}
 
 body.plain-only .fields,body.plain-only .src{display:none}
+.sjp{background:var(--red-soft);color:var(--red-1);border-color:var(--red-soft)}
+.suni{background:var(--green-soft);color:var(--green-1);border-color:var(--green-soft)}
+.scn{background:var(--yellow-soft);color:var(--yellow-1);border-color:var(--yellow-soft)}
+.stodo{background:var(--gray-soft);color:var(--gray-1);border-color:var(--gray-soft)}
+.jpbox{margin:0 0 12px 34px;padding:10px 14px;background:var(--red-soft);border-left:3px solid var(--red-1);
+  border-radius:0 8px 8px 0;font-size:14.5px;line-height:1.8;color:var(--t1)}
+.jpbox>b{display:block;font-size:12px;font-weight:600;color:var(--red-1);margin-bottom:2px}
+.jpbox.hint{background:var(--bg-mute);border-left-color:var(--t3);font-size:13px;color:var(--t2)}
+.jpbox.hint>b{color:var(--t3)}
+.jpbox ul{margin:0;padding-left:18px}
+.st-cn .plain,.st-cn .fields{opacity:.62}
+.cnorig summary{color:var(--yellow-1)}
+.intro.jpintro{border-left-color:var(--red-1);color:var(--t1)}
 .hidden{display:none!important}
 
 .empty{color:var(--t3);font-size:14px;padding:40px 0;text-align:center}
@@ -309,14 +456,14 @@ footer a{color:var(--t2)}
   .spacer{display:none}
   .jump{order:2}
   #theme{order:3}
-  #f-all{order:4}#f-a{order:5}#f-plain{order:6}
-  .count{order:7;margin-left:auto}
-  .search{order:8;width:auto;max-width:none;flex:1 1 100%;margin-top:2px}
+  #f-all{order:4}#f-a{order:5}#f-plain{order:6}#f-jp{order:7}
+  .count{order:8;margin-left:auto}
+  .search{order:9;width:auto;max-width:none;flex:1 1 100%;margin-top:2px}
   .search input{height:34px}
   .search kbd{display:none}
   /* 向下滚动后收成一行（标题+搜索+明暗），把竖向空间还给正文；滚回顶部再展开 */
   body.compact .jump,body.compact #f-all,body.compact #f-a,
-  body.compact #f-plain,body.compact .count{display:none}
+  body.compact #f-plain,body.compact #f-jp,body.compact .count{display:none}
   body.compact .search{order:2;flex:1 1 120px;margin-top:0}
   body.compact #theme{order:3}
   main{padding:16px 13px 110px}
@@ -329,7 +476,7 @@ footer a{color:var(--t2)}
 }
 @media (max-width:520px){
   .bar h1 small{display:none}
-  .chips,.plain,.fields,.src{margin-left:0}
+  .chips,.plain,.fields,.src,.jpbox{margin-left:0}
   .num{min-width:22px;height:22px;font-size:11px;line-height:22px}
 }
 /* 320-380px 的窄屏：按钮和节号下拉都收紧，否则顶栏会被挤到多占一到两行 */
@@ -348,14 +495,36 @@ footer a{color:var(--t2)}
 """
 
 
-def render_entry(e, sec_no):
+def _rows(f, keys=("成本", "收益")):
+    rows = []
+    for k in keys:
+        if f.get(k):
+            rows.append('<div class="f"><b>%s</b><div>%s</div></div>' % (k, inline(f[k])))
+    if f.get("备注"):
+        rows.append('<div class="f note"><b>备注</b><div>%s</div></div>' % inline(f["备注"]))
+    return rows
+
+
+def _src(label, src):
+    if not src:
+        return ""
+    n = link_count(src)
+    return ('<details class="src"><summary>%s%s</summary><div class="sbody">%s</div></details>'
+            % (label, "（%d 条链接）" % n if n else "", inline(src)))
+
+
+def render_entry(e, sec_no, ov=None):
+    """渲染一条。ov 是日本版叠加条目（可能为 None）。返回 (html, 状态, 显示用标题)。"""
     t = parse_tags(e["tags_raw"])
     f = e["fields"]
+    o = ov["f"] if ov else {}
+    st = jp_status(e, ov)
+    code, label = JP_STATUS[st]
     grade = (f.get("证据等级") or "?").strip()[:1]
     ratio = ratio_of(t)
-    chips = []
+    chips = ['<span class="badge s%s">%s</span>' % (code, label)]
     gcls = {"A": "gA", "B": "gB", "C": "gC"}.get(grade, "gC")
-    chips.append('<span class="badge %s">%s 级</span>' % (gcls, grade))
+    chips.append('<span class="badge %s" title="证据等级沿用原书，指原书引用的文献">%s 级</span>' % (gcls, grade))
     if ratio:
         chips.append('<span class="badge r%d">性价比 %s</span>' % (RATIO_ORDER[ratio], ratio))
     for k in ("口径",):
@@ -367,28 +536,45 @@ def render_entry(e, sec_no):
     if t.get("收益"):
         chips.append('<span class="tag">收益 %s</span>' % t["收益"])
 
-    rows = []
-    for k in ("成本", "收益"):
-        if f.get(k):
-            rows.append('<div class="f"><b>%s</b><div>%s</div></div>' % (k, inline(f[k])))
-    if f.get("备注"):
-        rows.append('<div class="f note"><b>备注</b><div>%s</div></div>' % inline(f["备注"]))
+    title = e["title"]
+    jp_html = ""
+    if st == "改写":
+        title = o.get("标题") or e["title"]
+        plain = o.get("说人话") or f.get("说人话", "")
+        rows = _rows(o)
+        if o.get("在日本"):
+            jp_html = '<div class="jpbox"><b>在日本</b>%s</div>' % inline(o["在日本"])
+        cn_rows = []
+        for k in ("说人话", "成本", "收益", "备注", "来源"):
+            if f.get(k):
+                cn_rows.append('<div class="f"><b>%s</b><div>%s</div></div>' % (k, inline(f[k])))
+        tail = (_src("日本来源", o.get("来源", "")) +
+                '<details class="src cnorig"><summary>中国原文：%s</summary><div class="sbody">%s</div></details>'
+                % (inline(e["title"]), "".join(cn_rows)))
+        body = '<p class="plain">%s</p>%s<div class="fields">%s</div>%s' % (
+            inline(plain), jp_html, "".join(rows), tail)
+    else:
+        if o.get("在日本"):
+            jp_html = '<div class="jpbox"><b>%s</b>%s</div>' % (
+                "在日本怎么办" if st == "仅中国" else "在日本", inline(o["在日本"]))
+        hints = glossary_hints(entry_text(e))
+        if hints:
+            jp_html += ('<div class="jpbox hint"><b>日本对照（自动）</b><ul>%s</ul></div>'
+                        % "".join("<li>%s</li>" % inline(h) for h in hints))
+        rows = _rows(f)
+        src = _src("来源", f.get("来源", "")) + _src("日本来源", o.get("来源", ""))
+        if st == "仅中国":
+            body = '%s<p class="plain">%s</p><div class="fields">%s</div>%s' % (
+                jp_html, inline(f.get("说人话", "")), "".join(rows), src)
+        else:
+            body = '<p class="plain">%s</p>%s<div class="fields">%s</div>%s' % (
+                inline(f.get("说人话", "")), jp_html, "".join(rows), src)
 
-    src = f.get("来源", "")
-    n = link_count(src)
-    src_html = ""
-    if src:
-        src_html = ('<details class="src"><summary>来源%s</summary>'
-                    '<div class="sbody">%s</div></details>'
-                    % ("（%d 条文献）" % n if n else "", inline(src)))
-
-    return ('<article class="card" id="s%d-%d" data-grade="%s" data-ratio="%s">'
-            '<div class="chead"><span class="num">%d</span><h3>%s</h3></div>'
-            '<div class="chips">%s</div>'
-            '<p class="plain">%s</p>'
-            '<div class="fields">%s</div>%s</article>') % (
-        sec_no, e["no"], grade, ratio or "-", e["no"], inline(e["title"]),
-        "".join(chips), inline(f.get("说人话", "")), "".join(rows), src_html)
+    html_ = ('<article class="card st-%s" id="s%d-%d" data-grade="%s" data-ratio="%s" data-jp="%s">'
+             '<div class="chead"><span class="num">%d</span><h3>%s</h3></div>'
+             '<div class="chips">%s</div>%s</article>') % (
+        code, sec_no, e["no"], grade, ratio or "-", code, e["no"], inline(title), "".join(chips), body)
+    return html_, st, title
 
 
 JS = r"""
@@ -401,6 +587,8 @@ const jump=document.getElementById('jump');
 const fAll=document.getElementById('f-all');
 const fA=document.getElementById('f-a');
 const fP=document.getElementById('f-plain');
+const fJ=document.getElementById('f-jp');
+let hideCN=false;
 const themeBtn=document.getElementById('theme');
 const topBtn=document.getElementById('top');
 let grade=null, plainOnly=false;
@@ -450,6 +638,7 @@ function apply(){
   cards.forEach(c=>{
     let ok=true;
     if(grade && c.dataset.grade!==grade) ok=false;
+    if(ok && hideCN && c.dataset.jp==='cn') ok=false;
     if(ok && term && !c.textContent.toLowerCase().includes(term)) ok=false;
     c.classList.toggle('hidden',!ok);
     if(ok) shown++;
@@ -483,6 +672,7 @@ function setMode(mode){
 fAll.onclick=()=>setMode('all');
 fA.onclick=()=>setMode('A');
 fP.onclick=()=>setMode('plain');
+fJ.onclick=()=>{hideCN=!hideCN;fJ.setAttribute('aria-pressed',String(hideCN));apply();};
 fAll.setAttribute('aria-pressed','true');
 
 if(jump){
@@ -549,30 +739,40 @@ def main():
     grade_cnt = {"A": 0, "B": 0, "C": 0}
     link_total = 0
 
+    jp_cnt = {k: 0 for k in JP_STATUS}
+
     for n in SECTIONS:
         p = find_file(n)
         title, intro, entries = parse(p)
+        jp_intro, jp_items = load_overlay(n)
+        ov_map = match_overlay(entries, jp_items, n)
         cards = []
         links = []
+        sec_jp = 0
         for e in entries:
             g = (e["fields"].get("证据等级") or "?").strip()[:1]
             if g in grade_cnt:
                 grade_cnt[g] += 1
             total += 1
             link_total += link_count(e["fields"].get("来源", "")) + link_count(e["fields"].get("备注", ""))
-            cards.append(render_entry(e, n))
+            card, st, shown_title = render_entry(e, n, ov_map.get(e["no"]))
+            cards.append(card)
+            jp_cnt[st] += 1
+            if st == "改写":
+                sec_jp += 1
             r = ratio_of(parse_tags(e["tags_raw"]))
-            short = e["title"] if len(e["title"]) <= 34 else e["title"][:33] + "…"
+            short = shown_title if len(shown_title) <= 34 else shown_title[:33] + "…"
             links.append('<a href="#s%d-%d" title="%s"><span class="dot d%d"></span>'
                          '<i>%d</i><span>%s</span></a>'
-                         % (n, e["no"], html.escape(e["title"], quote=True),
+                         % (n, e["no"], html.escape(shown_title, quote=True),
                             RATIO_ORDER.get(r, 2), e["no"], html.escape(short)))
         sec_toc.append('<div class="grp"><div class="gt">%s<small>%d 条</small></div>%s</div>'
                        % (inline(title), len(entries), "".join(links)))
         sec_html.append(
             '<section id="sec%d"><div class="sec-h"><h2>%s</h2>'
-            '<span class="meta">%d 条</span></div>%s%s</section>'
-            % (n, inline(title), len(entries),
+            '<span class="meta">%d 条 · 日本版 %d</span></div>%s%s%s</section>'
+            % (n, inline(title), len(entries), sec_jp,
+               ('<p class="intro jpintro">🇯🇵 %s</p>' % inline(" ".join(jp_intro))) if jp_intro else "",
                ('<p class="intro">%s</p>' % inline(" ".join(intro))) if intro else "",
                "".join(cards)))
         jump_opts.append('<option value="sec%d">%s</option>' % (n, html.escape(title)))
@@ -584,17 +784,18 @@ def main():
             '<meta name="color-scheme" content="light dark">'
             '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">'
             '<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1b1f">'
-            '<meta name="description" content="《高性价比人生指南》%s，共 %d 条建议，'
-            '每条标注成本、收益、证据等级（A/B/C）与原始文献链接。单文件、零依赖、可离线阅读。">'
-            '<title>高性价比人生指南 · %s</title><style>%s</style></head><body>'
+            '<meta name="description" content="《高性价比人生指南》日本生活版，%s，共 %d 条建议，'
+            '中国特有的制度、平台和电话换成日本对应的做法。单文件、零依赖、可离线阅读。">'
+            '<title>高性价比人生指南 · 日本生活版 · %s</title><style>%s</style></head><body>'
             % (SCOPE, total, SCOPE, CSS))
 
-    bar = ('<header class="bar"><h1>高性价比人生指南<small>%s</small></h1>'
+    bar = ('<header class="bar"><h1>高性价比人生指南 · 日本版<small>%s</small></h1>'
            '<select class="jump" id="jump" aria-label="跳转到某一节">%s</select>'
            '<div class="spacer"></div>'
            '<button class="btn" id="f-all">全部</button>'
            '<button class="btn" id="f-a">只看 A 级</button>'
            '<button class="btn" id="f-plain">只看说人话</button>'
+           '<button class="btn" id="f-jp" title="隐藏只在中国适用的条目">隐藏仅中国</button>'
            '<div class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/>'
            '<path d="M20 20l-3.5-3.5"/></svg>'
            '<input id="q" type="search" placeholder="搜索标题、说人话、收益…" autocomplete="off">'
@@ -610,11 +811,15 @@ def main():
             rev, '（%s）' % rev_date if rev_date else '')
 
     footer = ('<footer>%s。<br>'
-              '「说人话」「收益」等栏目为原文摘录，未作改写；本页共 %d 条，'
+              '日本版：🇯🇵 已改写 %d 条、🌏 通用 %d 条、🇨🇳 仅中国 %d 条、⏳ 待本地化 %d 条。'
+              '改写条目的「中国原文」折叠在卡片底部；日本制度和金额以官方最新公布为准，'
+              '涉及健康的问题必要时请咨询医生或药剂师。<br>'
+              '原书「说人话」「收益」等栏目为原文摘录；本页共 %d 条，'
               'A 级 %d 条、B 级 %d 条、C 级 %d 条，含 %d 条文献外链。<br>'
               '单文件自包含，不引用任何外部资源（正文中的文献链接除外），可离线阅读。'
               '由 build.py 生成。</footer>'
-              % (src_line, total, grade_cnt["A"], grade_cnt["B"], grade_cnt["C"], link_total))
+              % (src_line, jp_cnt["改写"], jp_cnt["通用"], jp_cnt["仅中国"], jp_cnt["待本地化"],
+                 total, grade_cnt["A"], grade_cnt["B"], grade_cnt["C"], link_total))
 
     shell = ('<div class="shell"><aside class="toc">%s</aside><main>%s'
              '<div class="empty hidden" id="empty">没有匹配的条目</div>%s'
@@ -636,6 +841,8 @@ def main():
     name.write_text(out, encoding="utf-8")
     print("范围 %s ｜ 节数 %d ｜ 条目 %d ｜ A %d B %d C %d ｜ 外链 %d"
           % (SCOPE, len(SECTIONS), total, grade_cnt["A"], grade_cnt["B"], grade_cnt["C"], link_total))
+    print("日本版 ｜ 改写 %d ｜ 通用 %d ｜ 仅中国 %d ｜ 待本地化 %d ｜ 标题对不上待复核 %d"
+          % (jp_cnt["改写"], jp_cnt["通用"], jp_cnt["仅中国"], jp_cnt["待本地化"], len(JP_WARN)))
     print("输出：%s  (%d 字节)" % (name, len(out.encode("utf-8"))))
 
 
